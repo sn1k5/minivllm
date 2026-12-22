@@ -68,6 +68,35 @@ def _cutlass(
     return result[0] if isinstance(result, (list, tuple)) else result
 
 
+def torch_moe_forward(
+    *,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Readable reference implementation used on CPU and for backend parity tests."""
+    output = torch.zeros_like(hidden_states)
+    if hidden_states.numel() == 0 or topk_ids.numel() == 0:
+        return output
+    for expert_id in range(w13_weight.shape[0]):
+        token_idx, choice_idx = (topk_ids == expert_id).nonzero(as_tuple=True)
+        if token_idx.numel() == 0:
+            continue
+        selected = hidden_states[token_idx]
+        w13 = w13_weight[expert_id].to(dtype=selected.dtype)
+        # Stored expert layout follows the CUTLASS convention: up | gate.
+        up, gate = torch.nn.functional.linear(selected, w13).chunk(2, dim=-1)
+        expert_out = torch.nn.functional.linear(
+            torch.nn.functional.silu(gate) * up,
+            w2_weight[expert_id].to(dtype=selected.dtype),
+        )
+        weights = topk_weights[token_idx, choice_idx].to(expert_out.dtype).unsqueeze(-1)
+        output.index_add_(0, token_idx, expert_out * weights)
+    return output
+
+
 def fused_moe_forward(
     *,
     backend: str,
@@ -77,6 +106,14 @@ def fused_moe_forward(
     w13_weight: torch.Tensor,
     w2_weight: torch.Tensor,
 ) -> torch.Tensor:
+    if backend == "torch":
+        return torch_moe_forward(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w13_weight=w13_weight,
+            w2_weight=w2_weight,
+        )
     if backend == "cutlass":
         return _cutlass(
             hidden_states=hidden_states,

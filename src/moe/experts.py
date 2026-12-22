@@ -6,7 +6,8 @@ import torch
 from torch import nn
 
 from ..distributed import divide, ensure_divisibility
-from .fused import fused_moe_forward
+from .fused import fused_moe_forward, torch_moe_forward
+from .offload import ExpertWeightCache
 from .parallel import MoEParallelConfig
 
 
@@ -80,6 +81,8 @@ class Experts(nn.Module):
         self.ep_size = parallel.ep_size
         self.ep_rank = parallel.ep_rank
         self.fused_backend = parallel.fused_backend
+        self._parallel = parallel
+        self._weight_cache: ExpertWeightCache | None = None
         self.expert_start, self.expert_end = local_expert_range(
             num_experts, parallel.ep_size, parallel.ep_rank
         )
@@ -167,19 +170,60 @@ class Experts(nn.Module):
         start = self.tp_rank * shard
         self.w2_weight.data.copy_(loaded[:, :, start : start + shard])
 
+    def _local_routing_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        mapping = self.expert_map.to(device=topk_ids.device, non_blocking=True)
+        return mapping[topk_ids.long()]
+
+    def _offloaded_forward(
+        self,
+        hidden_states: torch.Tensor,
+        local_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._weight_cache is None:
+            self._weight_cache = ExpertWeightCache(
+                self.w13_weight,
+                self.w2_weight,
+                capacity=self._parallel.expert_cache_size,
+                pin_memory=self._parallel.expert_pin_memory,
+                prefetch=self._parallel.expert_prefetch,
+            )
+            self._weight_cache.prepare(hidden_states.device)
+            if self._weight_cache.host_w13.data_ptr() != self.w13_weight.data_ptr():
+                self.w13_weight = nn.Parameter(self._weight_cache.host_w13, requires_grad=False)
+                self.w2_weight = nn.Parameter(self._weight_cache.host_w2, requires_grad=False)
+        packed = self._weight_cache.pack(local_ids, hidden_states.device)
+        # Unknown EP experts have local id -1.  Packed ids are only a compact physical
+        # layout, so use the readable reference path until fused kernels accept a mask.
+        return torch_moe_forward(
+            hidden_states=hidden_states,
+            topk_ids=packed.remapped_ids,
+            topk_weights=topk_weights,
+            w13_weight=packed.w13,
+            w2_weight=packed.w2,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
-        if not hidden_states.is_cuda:
-            raise RuntimeError("MoE fused kernels require CUDA tensors")
-        mapping = self.expert_map.to(device=topk_ids.device, non_blocking=True)
+        local_ids = self._local_routing_ids(topk_ids)
+        if self._parallel.expert_offload:
+            return self._offloaded_forward(hidden_states, local_ids, topk_weights)
+        if self.fused_backend == "torch" or not hidden_states.is_cuda:
+            return torch_moe_forward(
+                hidden_states=hidden_states,
+                topk_ids=local_ids,
+                topk_weights=topk_weights,
+                w13_weight=self.w13_weight,
+                w2_weight=self.w2_weight,
+            )
         return fused_moe_forward(
             backend=self.fused_backend,
             hidden_states=hidden_states,
-            topk_ids=mapping[topk_ids.long()],
+            topk_ids=local_ids,
             topk_weights=topk_weights,
             w13_weight=self.w13_weight,
             w2_weight=self.w2_weight,

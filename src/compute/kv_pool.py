@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import torch
+
+from .models.registry import full_attention_count, text_config
 from transformers import PretrainedConfig
 
 from ..distributed import all_gather, get_pp_group, get_pp_indices, get_tp_group
 
 
 def get_kv_dims(hf: PretrainedConfig) -> tuple[int, int, int]:
+    hf = text_config(hf)
     tp = get_tp_group()
     pp = get_pp_group()
     num_kv_heads = max(1, hf.num_key_value_heads // tp.size)
-    start, end = get_pp_indices(hf.num_hidden_layers, pp.group_rank, pp.size)
+    start, end = pp.layer_range or get_pp_indices(
+        hf.num_hidden_layers, pp.group_rank, pp.size
+    )
+    layers = full_attention_count(hf, start, end)
     head_dim = getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads)
-    return end - start, num_kv_heads, head_dim
+    return layers, num_kv_heads, head_dim
 
 
 class KVPool:

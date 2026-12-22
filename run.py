@@ -66,6 +66,14 @@ DEFAULTS = {
     "nccl_ifname": "",
     "enable_ep": False,
     "moe_backend": "auto",
+    "expert_offload_enable": False,
+    "expert_offload_cache_size": 8,
+    "expert_offload_pin_memory": True,
+    "expert_offload_prefetch": True,
+    "observability_enable": True,
+    "trace_capacity": 8192,
+    "trace_jsonl": None,
+    "attention_backend": "auto",
     # KV offload（仅 tp=pp=1）
     "offload_enable": False,
     "offload_host_blocks": 512,
@@ -118,6 +126,14 @@ def _make_engine(cfg: dict) -> Engine:
             nccl_ifname=cfg["nccl_ifname"],
             enable_ep=bool(cfg.get("enable_ep", False)),
             moe_backend=cfg.get("moe_backend", "auto"),
+            expert_offload_enable=bool(cfg.get("expert_offload_enable", False)),
+            expert_offload_cache_size=int(cfg.get("expert_offload_cache_size", 8)),
+            expert_offload_pin_memory=bool(cfg.get("expert_offload_pin_memory", True)),
+            expert_offload_prefetch=bool(cfg.get("expert_offload_prefetch", True)),
+            observability_enable=bool(cfg.get("observability_enable", True)),
+            trace_capacity=int(cfg.get("trace_capacity", 8192)),
+            trace_jsonl=cfg.get("trace_jsonl"),
+            attention_backend=cfg.get("attention_backend", "auto"),
             offload_enable=bool(cfg.get("offload_enable", False)),
             offload_host_blocks=int(cfg.get("offload_host_blocks", 512)),
             preemption_mode=cfg.get("preemption_mode", "auto"),
@@ -271,10 +287,18 @@ def main() -> None:
     )
     p.add_argument(
         "--moe-backend",
-        choices=("auto", "cutlass", "triton"),
+        choices=("auto", "cutlass", "triton", "torch"),
         default=None,
         help="fused MoE 后端（auto=SM89+ cutlass，否则 Triton）",
     )
+    p.add_argument(
+        "--expert-offload",
+        action="store_true",
+        help="CPU 保存全量专家，GPU 使用有界 LRU 缓存",
+    )
+    p.add_argument("--expert-cache-size", type=int, default=None,
+                   help="每层本地专家的 GPU 缓存容量；0=全量常驻")
+    p.add_argument("--trace-jsonl", default=None, help="可选全链路 trace JSONL 输出路径")
     # ---- KV offload / 调度策略 ----
     p.add_argument("--offload", action="store_true",
                    help="KV offload：淘汰满块换出到主机内存（tp=pp=1）")
@@ -351,6 +375,12 @@ def main() -> None:
         cfg["enable_ep"] = True
     if args.moe_backend is not None:
         cfg["moe_backend"] = args.moe_backend
+    if args.expert_offload:
+        cfg["expert_offload_enable"] = True
+    if args.expert_cache_size is not None:
+        cfg["expert_offload_cache_size"] = args.expert_cache_size
+    if args.trace_jsonl is not None:
+        cfg["trace_jsonl"] = args.trace_jsonl
     if args.offload:
         cfg["offload_enable"] = True
     if args.preemption is not None:

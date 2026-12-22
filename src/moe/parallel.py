@@ -8,8 +8,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Literal
 
-MoeBackend = Literal["cutlass", "triton"]
-MoeBackendPrefer = Literal["auto", "cutlass", "triton"]
+MoeBackend = Literal["cutlass", "triton", "torch"]
+MoeBackendPrefer = Literal["auto", "cutlass", "triton", "torch"]
 
 _CUTLASS_SMS = frozenset({89, 90, 100, 103, 110, 120, 121})
 
@@ -73,6 +73,10 @@ def resolve_moe_backend(
     *,
     device: int | None = None,
 ) -> MoeBackend:
+    if prefer == "torch":
+        return "torch"
+    if prefer == "auto" and not __import__("torch").cuda.is_available():
+        return "torch"
     if prefer == "cutlass":
         if not cutlass_moe_available(device=device):
             raise RuntimeError(
@@ -104,6 +108,10 @@ class MoEParallelConfig:
     ep_rank: int
     use_ep: bool
     fused_backend: MoeBackend
+    expert_offload: bool = False
+    expert_cache_size: int = 8
+    expert_pin_memory: bool = True
+    expert_prefetch: bool = True
 
     @classmethod
     def from_engine(
@@ -113,13 +121,23 @@ class MoEParallelConfig:
         tp_rank: int,
         enable_ep: bool,
         fused_backend: MoeBackend,
+        expert_offload: bool = False,
+        expert_cache_size: int = 8,
+        expert_pin_memory: bool = True,
+        expert_prefetch: bool = True,
     ) -> "MoEParallelConfig":
         if tp_size < 1:
             raise ValueError("tp_size must be >= 1")
         if not 0 <= tp_rank < tp_size:
             raise ValueError(f"tp_rank={tp_rank} out of range for tp_size={tp_size}")
-        if fused_backend not in ("cutlass", "triton"):
-            raise ValueError(f"fused_backend must be cutlass|triton, got {fused_backend!r}")
+        if fused_backend not in ("cutlass", "triton", "torch"):
+            raise ValueError(f"fused_backend must be cutlass|triton|torch, got {fused_backend!r}")
+        offload = dict(
+            expert_offload=expert_offload,
+            expert_cache_size=expert_cache_size,
+            expert_pin_memory=expert_pin_memory,
+            expert_prefetch=expert_prefetch,
+        )
         if enable_ep and tp_size > 1:
             return cls(
                 tp_size=1,
@@ -128,7 +146,7 @@ class MoEParallelConfig:
                 ep_rank=tp_rank,
                 use_ep=True,
                 fused_backend=fused_backend,
-            )
+                **offload,            )
         return cls(
             tp_size=tp_size,
             tp_rank=tp_rank,

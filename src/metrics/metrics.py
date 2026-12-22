@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import weakref
+
 
 def _fmt(v: float) -> str:
     return f"{v:g}"
@@ -97,8 +99,14 @@ class Metrics:
         self.prefix_cache_hit_tokens_total = Counter("prefix_cache_hit_tokens_total")
         self.prefix_cache_query_tokens_total = Counter("prefix_cache_query_tokens_total")
         self.preemptions_total = Counter("preemptions_total")
+        self._stages: dict[str, Histogram] = {}
+        self.expert_cache_hits = Counter("expert_cache_hits_total")
+        self.expert_cache_misses = Counter("expert_cache_misses_total")
+        self.expert_offload_bytes = Counter("expert_offload_bytes_total")
+        self.expert_cache_resident = Gauge("expert_cache_resident")
         self.spec_accept_tokens_total = Counter("spec_accept_tokens_total")
         self.spec_proposed_total = Counter("spec_proposed_total")
+        self._expert_caches: weakref.WeakSet = weakref.WeakSet()
         self._registry: list[tuple[str, object]] = [
             ("counter", self.request_ok),
             ("counter", self.request_abort),
@@ -115,11 +123,29 @@ class Metrics:
             ("counter", self.prefix_cache_hit_tokens_total),
             ("counter", self.prefix_cache_query_tokens_total),
             ("counter", self.preemptions_total),
+            ("counter", self.expert_cache_hits),
+            ("counter", self.expert_cache_misses),
+            ("counter", self.expert_offload_bytes),
+            ("gauge", self.expert_cache_resident),
             ("counter", self.spec_accept_tokens_total),
             ("counter", self.spec_proposed_total),
         ]
 
+    def register_expert_cache(self, cache) -> None:
+        """Track caches weakly so the resident gauge sums all live MoE layers."""
+        self._expert_caches.add(cache)
+
+    def observe_stage(self, stage: str, seconds: float) -> None:
+        """Record a consistently named stage histogram for slow-path diagnostics."""
+        if stage not in self._stages:
+            self._stages[stage] = Histogram("stage_seconds", _ITL_BUCKETS)
+            self._stages[stage].stage = stage
+        self._stages[stage].observe(seconds)
+
     def render(self) -> str:
+        self.expert_cache_resident.set(
+            sum(len(cache._cache) for cache in self._expert_caches)
+        )
         lines: list[str] = []
         for kind, obj in self._registry:
             metric = f"minivllm_{obj.name}"
@@ -128,6 +154,18 @@ class Metrics:
                 lines.extend(obj.lines(metric))
             else:
                 lines.append(f"{metric}{_labels_suffix(getattr(obj, 'labels', {}))} {_fmt(obj.value())}")
+        for stage, histogram in sorted(self._stages.items()):
+            metric = "minivllm_stage_seconds"
+            for line in histogram.lines(metric):
+                # Inject a label before the Prometheus value; this remains a single
+                # metric family and avoids unbounded Python-level metric names.
+                prefix, value = line.rsplit(" ", 1)
+                if "{" in prefix:
+                    name, labels = prefix.split("{", 1)
+                    prefix = f'{name}{{stage="{stage}",{labels}'
+                else:
+                    prefix = f'{prefix}{{stage="{stage}"}}'
+                lines.append(f"{prefix} {value}")
         return "\n".join(lines) + "\n"
 
 
@@ -145,3 +183,8 @@ def collect_engine_gauges(engine) -> dict:
         }
     except Exception:
         return {}
+
+
+# In-process callers share one registry.  The API and uniprocess engine must not
+# accidentally publish different counters.
+metrics = Metrics()

@@ -8,17 +8,20 @@ from contextlib import redirect_stdout
 import torch
 
 from ..config import EngineConfig
+from ..metrics.tracing import configure_rank, configure_tracing, trace_context, trace_span
 from ..data import SchedulerOutput
 from ..distributed import (
     destroy_distributed_environment,
     destroy_model_parallel,
     get_pp_group,
+    get_world_group,
     init_distributed_environment,
     initialize_model_parallel,
     set_expert_parallel,
     set_nccl_env,
     set_pp_layer_ranges,
 )
+from .device import move_model_to_device
 from .kv_pool import KVPool
 from .model_runner import ModelRunner
 from .models.loader import default_dtype_context, load_model, skip_param_init
@@ -39,6 +42,15 @@ class Worker:
         self.rank = rank
         self.tp_rank = tp_rank
         self.pp_rank = pp_rank
+        configure_rank(rank=rank, tp_rank=tp_rank, pp_rank=pp_rank)
+        trace_path = config.trace_jsonl
+        if trace_path and config.pp_size * config.tp_size > 1:
+            trace_path = f"{trace_path}.rank{rank}"
+        configure_tracing(
+            enabled=config.observability_enable,
+            capacity=config.trace_capacity,
+            jsonl_path=trace_path,
+        )
         self.tp_size = config.tp_size
         self.pp_size = config.pp_size
         self.world_size = config.world_size
@@ -52,6 +64,7 @@ class Worker:
         self.is_last_pp = False
         self.model_runner: ModelRunner | None = None
         self._mem_baseline = 0
+        self._step_id = 0
 
     def init_environment(self, init_method: str | None = None) -> None:
         from ..utils.cuda_env import apply_flashinfer_arch_list
@@ -120,26 +133,15 @@ class Worker:
 
     def _load_model(self) -> torch.nn.Module:
         from .layers.w8a16 import set_w8a16_enabled
-        from ..moe.parallel import MoEParallelConfig, resolve_moe_backend
-        from .models.qwen3_moe import Qwen3MoeForCausalLM
+        from .models.factory import create_model
 
-        # C1：模型构建前打开在线量化开关，线性层按 int8+scale 建参数
         set_w8a16_enabled(self.config.weight_quant == "w8a16")
-        with default_dtype_context(self.dtype):
-            with skip_param_init():
-                if self.config.is_moe:
-                    backend = resolve_moe_backend(self.config.moe_backend)
-                    parallel = MoEParallelConfig.from_engine(
-                        tp_size=self.tp_size,
-                        tp_rank=self.tp_rank,
-                        enable_ep=self.config.enable_ep,
-                        fused_backend=backend,
-                    )
-                    model = Qwen3MoeForCausalLM(self.config.hf_config, parallel=parallel)
-                else:
-                    model = Qwen3ForCausalLM(self.config.hf_config)
+        with default_dtype_context(self.dtype), skip_param_init():
+            model = create_model(self.config, tp_rank=self.tp_rank)
         load_model(model, self.config.model)
-        return model.to(dtype=self.dtype, device=self.device).eval()
+        model.to(dtype=self.dtype)
+        move_model_to_device(model, self.device)
+        return model.eval()
 
     def _probe_cg_footprint(self) -> int:
         probe_config = copy.copy(self.config)
@@ -206,6 +208,9 @@ class Worker:
         if self.model_runner is not None:
             self.model_runner.destroy()
             self.model_runner = None
+        recurrent_states = getattr(self.model, "recurrent_states", None)
+        if recurrent_states is not None:
+            recurrent_states.clear()
         if prefix_backend is not None:
             self.config.prefix_backend = prefix_backend
         assert self.model is not None and self.sampler is not None
@@ -217,10 +222,44 @@ class Worker:
     def execute_model(self, sched: SchedulerOutput) -> tuple[int, int] | None:
         """只发射前向 + 异步 D2H，不等待采样结果。"""
         assert self.model_runner is not None
-        result = self.model_runner.run_forward(sched)
+        request_ids = [s.seq_id for s in (*sched.prefills, *sched.decodes)]
+        with trace_context(step_id=self._step_id, request_ids=request_ids):
+            with trace_span(
+                "worker.execute_model",
+                prefill_tokens=sched.num_prefill_tokens(),
+                decode_tokens=sched.num_decode_tokens(),
+            ):
+                result = self.model_runner.run_forward(sched)
+        self._step_id += 1
         if not self.is_last_pp:
             return None
         return result
+
+    def release_states(self, seq_ids: list[int]) -> None:
+        if self.model_runner is not None:
+            self.model_runner.release_states(seq_ids)
+
+    def sync_traces(self) -> None:
+        """Collect one step's spans on rank 0 using the existing Gloo world group."""
+        if self.world_size == 1:
+            return
+        from ..metrics.tracing import ingest_trace_events
+
+        events = self.drain_traces()
+        gathered: list[list[dict] | None] = [None] * self.world_size
+        torch.distributed.all_gather_object(
+            gathered,
+            events,
+            group=get_world_group().cpu_group,
+        )
+        if self.rank == 0:
+            for rank_events in gathered:
+                ingest_trace_events(rank_events or [])
+
+    def drain_traces(self) -> list[dict]:
+        from ..metrics.tracing import drain_trace_events
+
+        return drain_trace_events()
 
     def read_samples(self, n_p: int, n_d: int) -> tuple[list[int], list[int]]:
         assert self.model_runner is not None

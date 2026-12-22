@@ -132,6 +132,7 @@ def _torch_attention(
     num_qo_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    topk_indices: list[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """SDPA 通路：gather 成 padded batch，attn_mask 屏蔽 padding 与 causal 越界。"""
     device = q.device
@@ -183,6 +184,17 @@ def _torch_attention(
     keep = (cols <= (kv_lens[:, None, None] - q_lens[:, None, None] + rows)) & (
         (rows < q_lens[:, None, None]) & (cols < kv_lens[:, None, None])
     )
+    if topk_indices is not None:
+        # Sparse selection is a reference path (not CUDA-graph capturable).  Keep the
+        # causal/padding mask above and intersect it with each query's allowed tokens.
+        sparse = torch.zeros_like(keep)
+        for batch_idx, indices in enumerate(topk_indices):
+            for query_idx in range(min(int(q_lens[batch_idx]), indices.shape[0])):
+                valid = indices[query_idx]
+                valid = valid[(valid >= 0) & (valid < max_kv)]
+                if valid.numel():
+                    sparse[batch_idx, query_idx, valid] = True
+        keep = keep & sparse
     mask = keep[:, None]  # [bs, 1, max_q, max_kv]
 
     o = F.scaled_dot_product_attention(
@@ -330,8 +342,35 @@ class Attention(nn.Module):
         self.layer_id = layer_id
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn: AttnInputs
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn: AttnInputs,
+        topk_indices: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        if topk_indices is not None:
+            meta = _ATTN_META
+            assert meta is not None and _BACKEND == "torch"
+            pool = meta.kv_cache
+            k_cache = pool[0, self.layer_id]
+            v_cache = pool[1, self.layer_id]
+            is_fp8 = pool.dtype == torch.float8_e4m3fn
+            scale = meta.kv_scale[self.layer_id] if is_fp8 else None
+            store_kvcache(
+                k, v,
+                k_cache.reshape(-1, self.num_kv_heads, self.head_dim),
+                v_cache.reshape(-1, self.num_kv_heads, self.head_dim),
+                attn.slot_mapping, scale,
+            )
+            q = q.contiguous().view(-1, self.num_heads, self.head_dim)
+            return _torch_attention(
+                q, k, v, k_cache, v_cache, scale,
+                attn.is_prefill, attn.cu_seqlens_q, attn.cu_seqlens_k,
+                attn.max_seqlen_q, attn.max_seqlen_k, attn.block_tables,
+                attn.cache_seqlens, self.num_heads, self.num_kv_heads,
+                self.head_dim, topk_indices,
+            )
         return torch.ops.vllm.attention(
             q,
             k,

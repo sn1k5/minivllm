@@ -8,11 +8,10 @@ from transformers import AutoConfig, PretrainedConfig
 
 
 def _is_moe_config(cfg: PretrainedConfig) -> bool:
-    arch = getattr(cfg, "architectures", None) or []
-    name = type(cfg).__name__
-    if any("Moe" in a or "MoE" in a for a in arch) or "Moe" in name or "MoE" in name:
-        return True
-    return int(getattr(cfg, "num_experts", 0) or 0) > 0
+    # Lazy import keeps lightweight configuration tools independent of model modules.
+    from .compute.models.registry import is_moe
+
+    return is_moe(cfg)
 
 
 @dataclass
@@ -58,11 +57,22 @@ class EngineConfig:
     pp_layer_counts: list[int] | None = None
 
     enable_ep: bool = False
-    moe_backend: Literal["auto", "cutlass", "triton"] = "auto"
+    moe_backend: Literal["auto", "cutlass", "triton", "torch"] = "auto"
 
     # ---- KV offload（HBM → 主机内存，仅 tp=pp=1 单进程可用）----
     offload_enable: bool = False
     offload_host_blocks: int = 1024
+
+    # ---- 专家权重卸载：CPU 持有全量，GPU 有界 LRU 缓存 ----
+    expert_offload_enable: bool = False
+    expert_offload_cache_size: int = 8  # 每 rank 的本地专家缓存数；0 = 全量常驻
+    expert_offload_pin_memory: bool = True
+    expert_offload_prefetch: bool = True
+
+    # ---- 全链路可观测：Prometheus + 有界 span + 可选 JSONL ----
+    observability_enable: bool = True
+    trace_capacity: int = 8192
+    trace_jsonl: str | None = None
 
     # ---- 调度策略 ----
     preemption_mode: Literal["auto", "recompute", "swap"] = "auto"
@@ -104,12 +114,35 @@ class EngineConfig:
             )
         if self.tp_size < 1 or self.pp_size < 1 or self.dp_size < 1:
             raise ValueError("tp_size / pp_size / dp_size must be >= 1")
-        if self.moe_backend not in ("auto", "cutlass", "triton"):
+        if self.moe_backend not in ("auto", "cutlass", "triton", "torch"):
             raise ValueError(
-                f"moe_backend must be auto|cutlass|triton, got {self.moe_backend!r}"
+                f"moe_backend must be auto|cutlass|triton|torch, got {self.moe_backend!r}"
             )
         self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
+        from .compute.models.registry import is_hybrid, is_qwen4, validate_supported
+
+        validate_supported(self.hf_config)
         self.is_moe = _is_moe_config(self.hf_config)
+        if self.expert_offload_enable and not self.is_moe:
+            raise ValueError("expert_offload_enable requires a MoE model")
+        if self.expert_offload_cache_size < 0:
+            raise ValueError("expert_offload_cache_size must be >= 0")
+        if self.trace_capacity < 16:
+            raise ValueError("trace_capacity must be >= 16")
+        if is_hybrid(self.hf_config):
+            # A prefix hit cannot reconstruct the convolution/recurrent state from KV alone.
+            # Reject silently incorrect combinations until block-level state snapshots exist.
+            if self.prefix_backend != "none":
+                raise ValueError("hybrid Qwen models currently require prefix_backend='none'")
+            if self.spec_algorithm != "none":
+                raise ValueError("hybrid Qwen models currently require spec_algorithm='none'")
+            if self.preemption_mode == "swap":
+                raise ValueError("hybrid Qwen models currently do not support recurrent-state swap")
+            self.enforce_eager = True
+            if self.weight_quant != "none":
+                raise ValueError("hybrid Qwen models currently require weight_quant='none'")
+            if is_qwen4(self.hf_config):
+                self.attention_backend = "torch"
         text = getattr(self.hf_config, "text_config", self.hf_config)
         self.context_len = min(
             self.context_len,

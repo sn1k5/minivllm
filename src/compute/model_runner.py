@@ -13,6 +13,7 @@ from ..distributed import (
     send_tensors,
 )
 from .batch import Batch
+from ..metrics.tracing import trace_span
 from .cuda_graph import CUDAGraphRunner
 from .kv_pool import KVPool
 from .layers.attention import (
@@ -42,9 +43,16 @@ class ModelRunner:
         self.block_size = kv.block_size
         self.kv_cache = kv.kv_cache
         self.dtype = kv.dtype
-        self.hidden_size = config.hf_config.hidden_size
+        self.hidden_size = getattr(
+            config.hf_config, "text_config", config.hf_config
+        ).hidden_size
+        from .models.registry import is_qwen4
+
+        self.recurrent_states = getattr(model, "recurrent_states", None)
         # 注意力后端：auto = 装 flash_attn 用 fa2，否则 torch SDPA 兜底
         backend = getattr(config, "attention_backend", "auto")
+        if is_qwen4(config.hf_config):
+            backend = "torch"  # QSA indices are data-dependent and require eager selection
         if backend == "auto":
             try:
                 import flash_attn  # noqa: F401
@@ -78,7 +86,7 @@ class ModelRunner:
             max_bs=max_bs,
             max_tokens=max(config.max_num_batched_tokens, max_bs),
             max_blocks=max_blocks,
-            vocab_size=config.hf_config.vocab_size,
+            vocab_size=getattr(config.hf_config, "text_config", config.hf_config).vocab_size,
             device=device,
             block_size=self.block_size,
         )
@@ -94,9 +102,13 @@ class ModelRunner:
             else None
         )
 
-        self._copy_stream = torch.cuda.Stream(device=device)
-        self._copy_event = torch.cuda.Event()
-        self._sample_cpu = torch.empty(max_bs * 2, dtype=torch.int64, pin_memory=True)
+        if device.type == "cuda":
+            self._copy_stream = torch.cuda.Stream(device=device)
+            self._copy_event = torch.cuda.Event()
+            self._sample_cpu = torch.empty(max_bs * 2, dtype=torch.int64, pin_memory=True)
+        else:
+            self._copy_stream = self._copy_event = None
+            self._sample_cpu = torch.empty(max_bs * 2, dtype=torch.int64)
 
         self.cuda_graph_runner: CUDAGraphRunner | None = None
         if not config.enforce_eager:
@@ -117,12 +129,15 @@ class ModelRunner:
             self.prefill_fn = self._build_compiled_prefill()
 
     def _make_pp_buffer(self, n: int) -> IntermediateTensors:
+        text = getattr(self.config.hf_config, "text_config", self.config.hf_config)
+        width = self.hidden_size * int(getattr(text, "hc_count", 1))
+        residual_width = 0 if self.recurrent_states is not None else width
         return IntermediateTensors(
             hidden_states=torch.empty(
-                n, self.hidden_size, dtype=self.dtype, device=self.device
+                n, width, dtype=self.dtype, device=self.device
             ),
             residual=torch.empty(
-                n, self.hidden_size, dtype=self.dtype, device=self.device
+                n, residual_width, dtype=self.dtype, device=self.device
             ),
         )
 
@@ -200,6 +215,12 @@ class ModelRunner:
     def _run_decode(self, seqs: list[SeqSchedule]):
         if not seqs:
             return None
+        if self.recurrent_states is not None:
+            self.model.begin_hybrid_batch(seqs)
+        with trace_span("model.decode", batch_size=len(seqs)):
+            return self._run_decode_inner(seqs)
+
+    def _run_decode_inner(self, seqs: list[SeqSchedule]):
         bs = len(seqs)
         pad_to = (
             self.cuda_graph_runner._pad_bs(bs)
@@ -284,6 +305,12 @@ class ModelRunner:
     def _run_prefill(self, seqs: list[SeqSchedule]):
         if not seqs:
             return None
+        if self.recurrent_states is not None:
+            self.model.begin_hybrid_batch(seqs)
+        with trace_span("model.prefill", batch_size=len(seqs)):
+            return self._run_prefill_inner(seqs)
+
+    def _run_prefill_inner(self, seqs: list[SeqSchedule]):
         n_tokens, max_q, max_k, has_cache = self.batch.build_prefill(seqs)
         bs = len(seqs)
         it = self._recv_intermediate(n_tokens) if not self.is_first_pp else None
@@ -331,7 +358,8 @@ class ModelRunner:
         return self._sample(bs, logits)
 
     def _sample(self, bs: int, logits: torch.Tensor) -> torch.Tensor:
-        return self.sampler(
+        with trace_span("model.sample", batch_size=bs):
+            return self.sampler(
             logits,
             self.batch.temperatures[:bs],
             top_ps=self.batch.top_ps[:bs],
@@ -352,7 +380,15 @@ class ModelRunner:
         n_d = 0 if d is None else d.numel()
         need = n_p + n_d
         if need > self._sample_cpu.numel():
-            self._sample_cpu = torch.empty(need, dtype=torch.int64, pin_memory=True)
+            self._sample_cpu = torch.empty(
+                need, dtype=torch.int64, pin_memory=self.device.type == "cuda"
+            )
+        if self._copy_stream is None:
+            if d is not None:
+                self._sample_cpu[:n_d].copy_(d)
+            if p is not None:
+                self._sample_cpu[n_d : n_d + n_p].copy_(p)
+            return n_p, n_d
         cur = torch.cuda.current_stream()
         self._copy_stream.wait_stream(cur)
         with torch.cuda.stream(self._copy_stream):
@@ -364,10 +400,16 @@ class ModelRunner:
         return n_p, n_d
 
     def read_samples(self, n_p: int, n_d: int) -> tuple[list[int], list[int]]:
-        self._copy_event.synchronize()
-        p_ids = self._sample_cpu[n_d : n_d + n_p].tolist() if n_p else []
-        d_ids = self._sample_cpu[:n_d].tolist() if n_d else []
+        with trace_span("sample.device_to_host", prefill=n_p, decode=n_d):
+            if self._copy_event is not None:
+                self._copy_event.synchronize()
+            p_ids = self._sample_cpu[n_d : n_d + n_p].tolist() if n_p else []
+            d_ids = self._sample_cpu[:n_d].tolist() if n_d else []
         return p_ids, d_ids
+
+    def release_states(self, seq_ids: list[int]) -> None:
+        if self.recurrent_states is not None:
+            self.recurrent_states.release(seq_ids)
 
     def _resolve_compile_mode(self) -> str:
         """单卡 / 仅 PP 用用户 mode；含 TP 时用 max-autotune-no-cudagraphs。"""

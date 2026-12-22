@@ -68,9 +68,10 @@ class ControlCommand(msgspec.Struct):
         用 msgspec 序列化，走 ControlChannel（CPU 后端）
     """
 
-    op: str                              # "execute" | "reset_kv" | "shutdown"
+    op: str                              # "execute" | "reset_kv" | "release_states" | "shutdown"
     sched: SchedulerOutput | None = None  # execute 时携带的调度数据
     prefix_backend: str | None = None     # reset_kv 时可选切换缓存后端
+    seq_ids: list[int] = msgspec.field(default_factory=list)
 
 
 # ------------------------------------------------------------------ #
@@ -123,6 +124,10 @@ class Executor(ABC):
 
     def shutdown(self) -> None:
         """通知所有 Worker 退出。单进程实现无需操作。"""
+        return None
+
+    def release_states(self, seq_ids: list[int]) -> None:
+        """Release request-owned hybrid state; dense models intentionally do nothing."""
         return None
 
 
@@ -179,11 +184,16 @@ def worker_loop(worker: Worker) -> None:
             worker.reset_kv(cmd.prefix_backend)
             continue
 
+        if cmd.op == "release_states":
+            worker.release_states(cmd.seq_ids)
+            continue
+
         if cmd.op != "execute":
             raise ValueError(f"unknown control op: {cmd.op}")
 
         # 执行前向。所有 rank 都参与（TP 需要集合通信，PP 需要逐段执行）。
         counts = worker.execute_model(cmd.sched)
+        worker.sync_traces()
 
         # 只有采样 rank 需要读结果并回传。
         if worker.rank != sampler_rank:
@@ -257,6 +267,9 @@ class UniprocExecutor(Executor):
 
     def read_samples(self, n_p: int, n_d: int) -> tuple[list[int], list[int]]:
         return self.worker.read_samples(n_p, n_d)
+
+    def release_states(self, seq_ids: list[int]) -> None:
+        self.worker.release_states(seq_ids)
 
     def collective_rpc(self, op: str, **payload) -> object:
         """单进程下无需广播，直接本地执行。"""
@@ -397,6 +410,7 @@ class MultiprocExecutor(Executor):
             op=op,
             sched=payload.get("sched"),
             prefix_backend=payload.get("prefix_backend"),
+            seq_ids=payload.get("seq_ids", []),
         )
         self._channel.broadcast(self._enc.encode(cmd), src=0)
         return None
@@ -417,6 +431,7 @@ class MultiprocExecutor(Executor):
 
         # rank0 本地执行。
         counts = self.worker.execute_model(wire)
+        self.worker.sync_traces()
 
         if self.sampler_rank == 0:
             # 纯 TP 或 pp=1：采样就在 rank0，直接返回。
@@ -438,6 +453,11 @@ class MultiprocExecutor(Executor):
             return self.worker.read_samples(n_p, n_d)
         p_ids, d_ids = self._dec_sample.decode(self._channel.recv(self.sampler_rank))
         return p_ids, d_ids
+
+    def release_states(self, seq_ids: list[int]) -> None:
+        if seq_ids:
+            self.collective_rpc("release_states", seq_ids=seq_ids)
+        self.worker.release_states(seq_ids)
 
     def shutdown(self) -> None:
         """广播 shutdown 命令，通知所有子进程退出命令循环。"""

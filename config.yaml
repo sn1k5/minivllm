@@ -48,7 +48,19 @@ nccl_ifname: ""  # 多机网卡名（如 ib0/eth0）；空=自动探测
 
 # --- MoE ---
 enable_ep: false          # true=在现有 TP ranks 上按 expert 切分（不扩大 world）
-moe_backend: "auto"       # auto / cutlass / triton；MoE 可开 --cg（workspace 池化）
+moe_backend: "auto"       # auto / cutlass / triton / torch；MoE 可开 --cg（workspace 池化）
+
+# --- 专家权重卸载 ---
+expert_offload_enable: false
+expert_offload_cache_size: 8   # 每层每 rank 的本地专家 LRU 容量；0=全量常驻
+expert_offload_pin_memory: true
+expert_offload_prefetch: true  # copy stream 发起当前所需专家 H2D，并建立流依赖
+
+# --- 全链路观测 ---
+observability_enable: true
+trace_capacity: 8192
+trace_jsonl: null              # 例如 traces/engine.jsonl；多 rank 自动分文件
+attention_backend: "auto"     # auto / fa2 / torch；Qwen4 强制 torch
 
 # --- KV offload（仅 tp=pp=1 单进程）---
 offload_enable: false     # true=淘汰的满块换出到主机内存，前缀命中时异步拉回

@@ -6,6 +6,7 @@ import torch
 
 from ..config import EngineConfig
 from ..data import EngineCoreOutput, KVManager, ScheduledBatch, Sequence
+from ..metrics.tracing import configure_rank, configure_tracing, trace_context, trace_span
 from .executor import create_executor
 from .scheduler import Scheduler
 
@@ -36,8 +37,16 @@ class EngineCore:
         device: torch.device,
         dtype: torch.dtype,
         executor=None,
+        dp_rank: int = 0,
     ) -> None:
         self.config = config
+        configure_tracing(
+            enabled=config.observability_enable,
+            capacity=config.trace_capacity,
+            jsonl_path=config.trace_jsonl if config.dp_size == 1 else None,
+        )
+        configure_rank(rank=0, dp_rank=dp_rank)
+        self._step_id = 0
         self.eos_token_id = eos_token_id
 
         # executor 可由外部注入（torchrun 场景下，rank0 的 MultiprocExecutor
@@ -111,7 +120,9 @@ class EngineCore:
                         用于上层统计吞吐。
         """
         # ---- 调度 ----
-        sched: ScheduledBatch = self.scheduler.schedule()
+        with trace_context(step_id=self._step_id):
+            with trace_span("scheduler.schedule"):
+                sched: ScheduledBatch = self.scheduler.schedule()
 
         if sched.is_empty():
             # 调度器没有产出，但仍有未完成请求。
@@ -166,22 +177,31 @@ class EngineCore:
 
         # ---- 执行 ----
         # run 返回 (n_prefill, n_decode)，即本步实际跑的请求数。
-        n_p, n_d = self.executor.run(sched)
-        self.last_num_cached_tokens = self.kv.last_num_cached_tokens
+        request_ids = [s.seq_id for s in (*sched.prefills, *sched.decodes)]
+        with trace_context(step_id=self._step_id, request_ids=request_ids):
+            with trace_span("executor.run"):
+                n_p, n_d = self.executor.run(sched)
+            self.last_num_cached_tokens = self.kv.last_num_cached_tokens
 
-        # 本步处理的 token 数：
-        #   prefill 按实际调度的 token 数计（可能命中前缀缓存后少于原始长度）
-        #   decode 每个请求只算 1 个 token
-        prefill_toks = sum(s.num_scheduled_tokens for s in sched.prefills)
-        metric = prefill_toks + len(sched.decodes)
+            # 本步处理的 token 数：
+            #   prefill 按实际调度的 token 数计（可能命中前缀缓存后少于原始长度）
+            #   decode 每个请求只算 1 个 token
+            prefill_toks = sum(s.num_scheduled_tokens for s in sched.prefills)
+            metric = prefill_toks + len(sched.decodes)
 
-        # ---- 采样与后处理 ----
-        # 从执行器读回采样结果（prefill 和 decode 分开返回）。
-        p_ids, d_ids = self.executor.read_samples(n_p, n_d)
+            # ---- 采样与后处理 ----
+            # 从执行器读回采样结果（prefill 和 decode 分开返回）。
+            with trace_span("executor.read_samples"):
+                p_ids, d_ids = self.executor.read_samples(n_p, n_d)
 
-        # 调度器根据采样结果更新各序列状态：
-        #   追加新 token、判断是否结束、回收已完成序列的 KV 块。
-        outputs = self.scheduler.update(sched, p_ids, d_ids)
+            # 调度器根据采样结果更新各序列状态：
+            #   追加新 token、判断是否结束、回收已完成序列的 KV 块。
+            with trace_span("scheduler.update"):
+                outputs = self.scheduler.update(sched, p_ids, d_ids)
+            finished = [output.seq_id for output in outputs if output.is_finished]
+            if finished:
+                self.executor.release_states(finished)
+        self._step_id += 1
         return outputs, metric
 
     # ------------------------------------------------------------------ #

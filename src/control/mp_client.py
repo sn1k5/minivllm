@@ -86,6 +86,7 @@ class CoreOutput(msgspec.Struct):
 
     outputs: list[EngineCoreOutput]
     metric: int = 0
+    traces: list[dict] = msgspec.field(default_factory=list)
 
 
 # ------------------------------------------------------------------ #
@@ -102,6 +103,7 @@ def run_engine_core_proc(
     in_addr: str,
     out_addr: str,
     ready,  # multiprocessing.Event
+    dp_rank: int = 0,
 ) -> None:
     """
         单个 DP 副本：本进程 EngineCore + 一对 ZMQ socket。
@@ -111,7 +113,8 @@ def run_engine_core_proc(
     """
     assert config.dp_size == 1, "replica config must flatten dp_size to 1"
     core = EngineCore(
-        config, eos_token_id=eos_token_id, device=torch.device(device), dtype=dtype
+        config, eos_token_id=eos_token_id, device=torch.device(device), dtype=dtype,
+        dp_rank=dp_rank,
     )
     ctx = zmq.Context()
     in_sock = ctx.socket(zmq.PULL)
@@ -143,7 +146,11 @@ def run_engine_core_proc(
 
             if core.has_unfinished():
                 outputs, metric = core.step()
-                out_sock.send(enc.encode(CoreOutput(outputs=outputs, metric=metric)))
+                from ..metrics.tracing import drain_trace_events
+
+                out_sock.send(enc.encode(CoreOutput(
+                    outputs=outputs, metric=metric, traces=drain_trace_events(),
+                )))
             else:
                 time.sleep(0.0002)
     finally:
@@ -205,6 +212,7 @@ class MPClient(EngineCoreClient):
                     in_addr=in_addr,
                     out_addr=out_addr,
                     ready=ready,
+                    dp_rank=r,
                 ),
                 # 副本内 TP/PP 还会再 spawn Worker；daemon 进程不能有子进程。
                 daemon=False,
@@ -267,6 +275,10 @@ class MPClient(EngineCoreClient):
                 break
             for sock in socks:
                 msg = self._dec.decode(sock.recv())
+                if msg.traces:
+                    from ..metrics.tracing import ingest_trace_events
+
+                    ingest_trace_events(msg.traces)
                 outputs.extend(msg.outputs)
                 metric += msg.metric
                 for o in msg.outputs:

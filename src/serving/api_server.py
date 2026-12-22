@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from ..control.engine import Engine
 from ..data.sequence import Sequence
-from ..metrics.metrics import Metrics, collect_engine_gauges
+from ..metrics.metrics import collect_engine_gauges, metrics
 from ..sampling_params import SamplingParams
 from .async_engine import AsyncEngine
 from .tool_parser import HermesToolParser, parse_tool_calls
@@ -51,7 +51,6 @@ class ProbeRequest(BaseModel):
 def create_app(config) -> FastAPI:
     """构建 FastAPI 应用并拉起引擎。"""
     engine = Engine(config)
-    metrics = Metrics()
     async_engine = AsyncEngine(engine, metrics)
     model_name = Path(config.model).name
 
@@ -267,6 +266,18 @@ def create_app(config) -> FastAPI:
             "max_num_seqs": config.max_num_seqs,
             "prefix_backend": config.prefix_backend,
         }
+
+    @app.get("/internal/traces")
+    async def internal_traces(limit: int = 200, step_id: int | None = None):
+        from ..metrics.tracing import recent_traces
+
+        return {"events": recent_traces(limit, step_id=step_id)}
+
+    @app.get("/internal/traces/summary")
+    async def internal_trace_summary():
+        from ..metrics.tracing import trace_summary
+
+        return trace_summary()
 
     @app.post("/internal/prefix_probe")
     async def prefix_probe(req: ProbeRequest):

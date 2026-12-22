@@ -6,7 +6,7 @@
     <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.13+-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch"></a>
     <a href="https://triton-lang.org/"><img src="https://img.shields.io/badge/Triton-3.x-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Triton"></a>
   </p>
-  <p>从零实现的 Qwen3 推理引擎：调度、显存、并行、量化、投机解码、服务化全链路。</p>
+  <p>面向学习与审查的多卡 Qwen 推理引擎：调度、显存、并行、混合模型、量化、投机解码、专家卸载与全链路观测。</p>
 </div>
 
 ---
@@ -22,9 +22,14 @@
 | 量化 | W8A16 在线权重量化（Triton dequant GEMM）、KV cache FP8 |
 | 并行 | TP / PP / DP / EP（MoE 专家并行），EngineCore 多进程执行 |
 | 算子 | FlashAttention paged attention、Decode CUDA Graph、fused MoE（cutlass/triton） |
+| 新模型 | Qwen3-Next dense/MoE、Qwen4 dense/MoE 文本模型；GDN、QSA、hyper-connection、PLE；tiny 官方 CPU 数值对照 |
+| 专家卸载 | CPU 全量专家源权重、GPU 有界 LRU、pinned H2D/copy stream、路由 id 打包重映射 |
+| 全链路观测 | 请求/step/rank span、分阶段 Prometheus、recent/summary、可选 JSONL、跨 rank 与 DP 回传 |
 | 服务化 | OpenAI 兼容 API（流式、tool calling、stop strings）、缓存感知多实例路由、Prometheus 指标 |
 
-架构与模块设计文档：[`docs/`](docs/)（引擎原理见 `docs/00-MoE概述.md` 系列，新模块见 `docs/modules/`，待办与已知限制见 [`docs/ROADMAP-未完成与后续.md`](docs/ROADMAP-未完成与后续.md)）。
+> 验证边界：CPU tiny parity 不等于真实大模型或 GPU/多卡验收。混合模型当前禁用 prefix cache、n-gram、W8A16 和 recurrent-state swap，并强制 eager；Qwen4 使用 Torch attention。
+
+**推荐阅读顺序**：[`docs/00-项目导览.md`](docs/00-项目导览.md) → [`docs/01-源码与测试对应表.md`](docs/01-源码与测试对应表.md) → Control/Compute/Data 与专项文档。方案取舍和项目质询见 [`docs/90-面试问答.md`](docs/90-面试问答.md)，4090 验收见 [`docs/14-GPU迁移验收.md`](docs/14-GPU迁移验收.md)。历史设计文档仍保留在原目录中。
 
 ## 快速开始
 
@@ -62,6 +67,8 @@ python run.py --admission conservative       # 保守准入
 python run.py --spec ngram --temperature 0   # n-gram 投机解码
 python run.py --weight-quant w8a16           # W8A16 权重量化
 python run.py --kv-dtype fp8                 # KV cache FP8
+python run.py --expert-offload --expert-cache-size 8 --moe-backend torch  # 专家 LRU
+python run.py --trace-jsonl traces/engine.jsonl                         # 全链路事件导出
 ```
 
 ## 服务化

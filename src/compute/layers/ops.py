@@ -35,7 +35,9 @@ def _flashinfer():
 
 @torch.library.custom_op("vllm::silu_and_mul", mutates_args=())
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
-
+    if not x.is_cuda:
+        gate, up = x.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
     return _flashinfer()["silu"](x)
 
 

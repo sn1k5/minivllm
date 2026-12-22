@@ -1,8 +1,20 @@
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+
+from .kv_reference import gather_kv_reference, store_kvcache_reference
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # CPU-only development still uses the reference operators below.
+    class _MissingTriton:
+        @staticmethod
+        def jit(function):
+            return function
+
+    triton = _MissingTriton()
+    tl = None
 
 
 @triton.jit
@@ -41,6 +53,9 @@ def store_kvcache(
     scale: torch.Tensor | None = None,
 ) -> None:
     """KV 写入页池。scale 非 None 时走 FP8 量化路径（per-token scale）。"""
+    if not key.is_cuda:
+        store_kvcache_reference(key, value, k_cache, v_cache, slot_mapping, scale)
+        return
     if not key.is_contiguous():
         key = key.contiguous()
     if not value.is_contiguous():
@@ -243,6 +258,11 @@ def gather_kv_padded(
     传 out 时写入给定缓冲（尺寸按 256 对齐，避免反复分配）。
     """
     n_seq = block_tables.shape[0]
+    if not k_cache.is_cuda:
+        return gather_kv_reference(
+            k_cache, v_cache, block_tables, seq_lens, max_kv, dtype,
+            block_size, scale, out,
+        )
     h, d = k_cache.shape[2], k_cache.shape[3]
     if out is None:
         k_out = torch.zeros((n_seq, max_kv, h, d), dtype=dtype, device=k_cache.device)

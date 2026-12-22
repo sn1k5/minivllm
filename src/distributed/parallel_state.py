@@ -36,6 +36,7 @@ class Group:
         self.group_rank = ranks.index(rank)
         self._owns_device_group = False
         self._owns_cpu_group = False
+        self.layer_range: tuple[int, int] | None = None
         if device_group is not None:
             self.device_group = device_group
         elif self.size > 1:
