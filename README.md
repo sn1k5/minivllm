@@ -29,7 +29,7 @@
 
 > 验证边界：CPU tiny parity 不等于真实大模型或 GPU/多卡验收。混合模型当前禁用 prefix cache、n-gram、W8A16 和 recurrent-state swap，并强制 eager；Qwen4 使用 Torch attention。
 
-**推荐阅读顺序**：[`docs/00-项目导览.md`](docs/00-项目导览.md) → [`docs/01-源码与测试对应表.md`](docs/01-源码与测试对应表.md) → Control/Compute/Data 与专项文档。方案取舍和项目质询见 [`docs/90-面试问答.md`](docs/90-面试问答.md)，4090 验收见 [`docs/14-GPU迁移验收.md`](docs/14-GPU迁移验收.md)。历史设计文档仍保留在原目录中。
+**推荐阅读顺序**：[`docs/00-项目导览.md`](docs/00-项目导览.md) → [`docs/01-源码与测试对应表.md`](docs/01-源码与测试对应表.md) → Control/Compute/Data 与专项文档。[`docs/90-面试问答.md`](docs/90-面试问答.md) 含 150 个主问题及连续追问，重点深挖项目亮点、真实困难、单卡/多卡完整差异和各模块设计取舍；4090 验收见 [`docs/14-GPU迁移验收.md`](docs/14-GPU迁移验收.md)。历史设计文档仍保留在原目录中。
 
 ## 快速开始
 
